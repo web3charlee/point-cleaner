@@ -1,0 +1,179 @@
+# vxray feasibility test: can the host read, and erase, a virtax machine's memory?
+# Put this file in a public repo at .github/workflows/canary.yml
+name: canary
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: Check the runner
+        run: |
+          uname -r
+          free -h
+          ls -l /dev/kvm
+
+      - name: Install virtax on this runner
+        run: |
+          set -euo pipefail
+          releases=https://storage.googleapis.com/virtax-releases
+          read -r card addr < <(ip -4 -json route get 1.1.1.1 | jq -r '.[0] | "\(.dev) \(.prefsrc)"')
+
+          # the installer reaches the host over SSH, even when the host is itself
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519
+          cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          chmod go-w ~
+          sudo systemctl start ssh
+          ssh-keyscan -H "$addr" >> ~/.ssh/known_hosts 2>/dev/null
+
+          sudo sysctl -w net.ipv4.conf.all.rp_filter=2
+          sudo iptables -I FORWARD -s 10.64.0.0/10 -j ACCEPT
+          sudo iptables -I FORWARD -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+          curl -fsSLO "$releases/latest/virtax-install-linux-x86_64"
+          curl -fsSLO "$releases/latest/SHA256SUMS"
+          grep ' virtax-install-linux-x86_64$' SHA256SUMS | sha256sum -c
+          chmod +x virtax-install-linux-x86_64
+          ./virtax-install-linux-x86_64 init --example single-node
+          sed -i -e "s/ubuntu@192\.0\.2\.10/$USER@$addr/" \
+                 -e "s/192\.0\.2\.10/$addr/g" \
+                 -e "s/^outside = .*/outside = \"$card\"/" cluster.toml
+          ./virtax-install-linux-x86_64 up cluster.toml
+
+          curl -fsSL "$releases/install-vx.sh" | sh
+          key=$(cat .virtax-state/api-key)
+          echo "::add-mask::$key"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "VIRTAX_API=$addr" >> "$GITHUB_ENV"
+          echo "VIRTAX_API_KEY=$key" >> "$GITHUB_ENV"
+
+      - name: Start a machine
+        run: |
+          set -euo pipefail
+          vx --version
+          vx node list
+          boot=$(vx disk from-image docker.io/library/busybox:1.37 --name boot --json | jq -r .id)
+          vx disk wait "$boot"
+          machine=$(vx machine create "$boot" --name canary --memory 512M --json -- sleep 86400 | jq -r .id)
+          timeout 120 vx machine wait "$machine" running
+          vx machine exec "$machine" -- uname -r
+          echo "MACHINE=$machine" >> "$GITHUB_ENV"
+
+      - name: Write the memory reader
+        run: |
+          cat > find.py <<'EOF'
+          import glob, sys, time
+
+          canary = b"vxray-" + sys.argv[1].encode()
+          note = b"OSRELEASE=6."
+          STEP = 1 << 20
+
+
+          def program(proc):
+              try:
+                  return open(proc + "/cmdline", "rb").read().split(b"\0")[0]
+              except OSError:
+                  return b""
+
+
+          programs = {p: program(p) for p in glob.glob("/proc/[0-9]*")}
+          vmms = [p for p, name in programs.items() if b"virtax-vmm" in name]
+          print("virtax-vmm processes:", len(vmms))
+          if not vmms:
+              print("programs with virtax in the name:", sorted({n for n in programs.values() if b"virtax" in n}))
+          found, info, total, started = [], [], 0, time.time()
+
+          for proc in vmms:
+              mem = open(proc + "/mem", "rb", 0)
+              for line in open(proc + "/maps"):
+                  part = line.split(maxsplit=5)
+                  low, high = (int(x, 16) for x in part[0].split("-"))
+                  if "r" not in part[1]:
+                      continue
+                  size = high - low
+                  name = part[5].strip() if len(part) > 5 else "(anonymous)"
+                  if size >= 16 << 20:
+                      print(f"  map {size >> 20:6} MiB  offset {part[2]}  {part[1]}  {name}")
+                  for at in range(low, high, STEP):
+                      try:
+                          mem.seek(at)
+                          data = mem.read(min(STEP + 8192, high - at))
+                      except (OSError, OverflowError, ValueError):
+                          continue
+                      total += min(len(data), STEP)
+                      i = data.find(canary)
+                      while 0 <= i < STEP:
+                          found.append((size, name, at + i - low, proc, at + i))
+                          i = data.find(canary, i + 1)
+                      i = data.find(note)
+                      if 0 <= i < STEP and not info and size >= 16 << 20:
+                          info = data[i:i + 8192].split(b"\0")[0].decode(errors="replace").splitlines()
+
+          print(f"read {total >> 20} MiB in {time.time() - started:.1f} s")
+          for size, name, where, _, _ in found[:10]:
+              print(f"canary at +{where:#x} in a {size >> 20} MiB mapping: {name}")
+          wanted = ("OSRELEASE", "PAGESIZE", "KERNELOFFSET", "SYMBOL(swapper_pg_dir)", "SYMBOL(_stext)")
+          for row in info:
+              if row.startswith(wanted):
+                  print("vmcoreinfo:", row)
+
+          big = [f for f in found if f[0] >= 16 << 20]
+          print("RESULT canary:", "FOUND in guest RAM" if big else "NOT FOUND in guest RAM")
+          print("RESULT vmcoreinfo:", "FOUND" if info else "NOT FOUND")
+          if "--wipe" in sys.argv:
+              for _, _, _, proc, address in big:
+                  with open(proc + "/mem", "r+b", 0) as mem:
+                      mem.seek(address)
+                      mem.write(bytes(len(canary)))
+              print("RESULT wiped copies:", len(big))
+          sys.exit(0 if big else 1)
+          EOF
+
+      - name: The test
+        run: |
+          set -euo pipefail
+          c=$(openssl rand -hex 8)
+
+          echo "== control: before the canary exists, nothing may be found"
+          if sudo python3 find.py "$c"; then
+            echo "control failed: found a canary that was never written"
+            exit 1
+          fi
+
+          echo "== write the canary inside the machine, in memory only"
+          vx machine exec "$MACHINE" -- sh -c "mkdir -p /c && mount -t tmpfs none /c && printf 'vxray-%s' $c > /c/c"
+
+          echo "== read the machine's memory from the host"
+          sudo python3 find.py "$c"
+
+          echo "== erase it from the host, then look from inside the machine"
+          sudo python3 find.py "$c" --wipe
+          after=$(vx machine exec "$MACHINE" -- od -An -v -tx1 /c/c | tr -d ' \n')
+          echo "the file now reads: $after"
+          if [[ "$after" =~ ^0+$ ]]; then
+            echo "RESULT wipe: PASS, the machine sees it erased"
+          else
+            echo "RESULT wipe: FAIL"
+            exit 1
+          fi
+
+      - name: Facts needed for the next step
+        if: always() && env.MACHINE != ''
+        run: |
+          vx machine exec "$MACHINE" -- sh -c "grep -E 'System RAM|Kernel' /proc/iomem; grep -w _stext /proc/kallsyms"
+
+      - name: virtax logs, only if something broke
+        if: failure()
+        run: |
+          sudo journalctl --no-pager -n 200 -u 'virtax-*' || true
+          sudo dmesg | tail -n 40 || true
