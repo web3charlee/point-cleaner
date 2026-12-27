@@ -1,5 +1,4 @@
-# vxray feasibility test: can the host read, and erase, a virtax machine's memory?
-# Put this file in a public repo at .github/workflows/canary.yml
+
 name: canary
 
 on:
@@ -60,7 +59,7 @@ jobs:
       - name: Start a machine
         run: |
           set -euo pipefail
-          vx --version
+          vx version
           vx node list
           boot=$(vx disk from-image docker.io/library/busybox:1.37 --name boot --json | jq -r .id)
           vx disk wait "$boot"
