@@ -1,0 +1,71 @@
+name: demo
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tests
+        run: sudo python3 -m unittest -v
+
+      - name: Install virtax on this runner
+        run: |
+          set -euo pipefail
+          releases=https://storage.googleapis.com/virtax-releases
+          read -r card addr < <(ip -4 -json route get 1.1.1.1 | jq -r '.[0] | "\(.dev) \(.prefsrc)"')
+
+          # the installer reaches the host over SSH, even when the host is itself
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519
+          cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          chmod go-w ~
+          sudo systemctl start ssh
+          ssh-keyscan -H "$addr" >> ~/.ssh/known_hosts 2>/dev/null
+
+          sudo sysctl -w net.ipv4.conf.all.rp_filter=2
+          sudo iptables -I FORWARD -s 10.64.0.0/10 -j ACCEPT
+          sudo iptables -I FORWARD -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+          curl -fsSLO "$releases/latest/virtax-install-linux-x86_64"
+          curl -fsSLO "$releases/latest/SHA256SUMS"
+          grep ' virtax-install-linux-x86_64$' SHA256SUMS | sha256sum -c
+          chmod +x virtax-install-linux-x86_64
+          ./virtax-install-linux-x86_64 init --example single-node
+          sed -i -e "s/ubuntu@192\.0\.2\.10/$USER@$addr/" \
+                 -e "s/192\.0\.2\.10/$addr/g" \
+                 -e "s/^outside = .*/outside = \"$card\"/" cluster.toml
+          ./virtax-install-linux-x86_64 up cluster.toml
+
+          curl -fsSL "$releases/install-vx.sh" | sh
+          key=$(cat .virtax-state/api-key)
+          echo "::add-mask::$key"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "VIRTAX_API=$addr" >> "$GITHUB_ENV"
+          echo "VIRTAX_API_KEY=$key" >> "$GITHUB_ENV"
+
+      - name: Clean a point that holds a key
+        run: sudo -E env "PATH=$PATH" bash demo/demo.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: receipt
+          path: receipt.json
+          if-no-files-found: ignore
+
+      - name: virtax logs, only if something broke
+        if: failure()
+        run: |
+          sudo journalctl --no-pager -n 200 -u 'virtax-*' || true
+          sudo dmesg | tail -n 40 || true
